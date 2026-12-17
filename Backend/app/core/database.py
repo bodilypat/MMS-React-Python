@@ -1,20 +1,30 @@
-#app/core/database.py
+# Medical Management System
+# app/core/database.py
 
-from sqlalchemy import create_engine
-from sqlalchemy.ext.declarative import declarative_base
-from sqlalchemy.orm import sessionmaker
-from app.core.config import settings
+from collections.abc import Generator
 
-engine = create_engine(
+from sqlalchemy import Engine, create_engine  # type: ignore[import-not-found]
+from sqlalchemy.orm import Session, declarative_base, sessionmaker  # type: ignore[import-not-found]
+
+from .config import settings
+
+engine: Engine = create_engine(
     settings.SQLALCHEMY_DATABASE_URL,
-    pool_pre_ping=True
+    pool_pre_ping=True,
 )
 
-SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+SessionLocal = sessionmaker(
+    bind=engine,
+    autocommit=False,
+    autoflush=False,
+    expire_on_commit=False,
+)
 Base = declarative_base()
 
+
 # Dependency for FastAPI routes
-def get_db():
+def get_db() -> Generator[Session, None, None]:
+    """Provide a database session for the lifetime of a request."""
     db = SessionLocal()
     try:
         yield db
