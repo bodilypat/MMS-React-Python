@@ -1,59 +1,40 @@
-#app/main.py
+# Medical Management System
+# backend/app/main.py
 
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
-from app.core.config import settings
-from app.core.logging import setup_logging
-from app.core.middleware import add_custom_middleware 
-from app.database import engine, Base 
+from fastapi import FastAPI  # type: ignore[import-not-found]
+from fastapi.middleware.cors import CORSMiddleware  # type: ignore[import-not-found]
 
-# Initialize logging
-setup_logging()
+from .api.v1.router import api_router  # type: ignore[import-not-found]
 
-# Create database tables(Optional: use Alembic for migrations in production)
-Base.metadata.create_all(bind=engine)
-
-# Initialize FastAPI app
 app = FastAPI(
     title="Medical Management System API",
-    description="API for managing patients, doctors, appointments, billing, pharmacy, and reports",
+    description="REST API for Medical Management System",
     version="1.0.0"
 )
 
-# CORS configuration
-origins = settings.BACKEND_CORS_ORIGINS
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=origins,
+    allow_origins=["http://localhost:5173"],
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+    allow_headers=["Content-Type", "Authorization"],
 )
 
-# Add custom middleware (Logging, authentication, etc.)
-add_custom_middleware(app)
+app.include_router(
+    api_router,
+    prefix="/api/v1"
+)
 
-#include API routers (versioned)
-app.include_router(api_router, prefix="/api/v1")
-
-# Startup event 
-@app.on_event("startup")
-async def startup_event():
-    print("Medical Management System API is starting up...")
-    # Initialize Redis, cache, background tasks
-    # await init_redis_pool()
-    # await init_cache()
-
-# Shutdown event
-@app.on_event("shutdown")
-async def shutdown_event():
-    print("Medical Management System API is shutting down...")
-    # Close database connections, Redis pool, etc.
-    # await close_redis_pool()
-
-#Root endpoint
-@app.get("/", tags=["Root"])
+@app.get("/")
 def root():
-    return {"message": "Welcome to the Medical Management System API!"}
+    return {
+        "success": True,
+        "message": "Medical Management API is running"
+    }
 
-
+@app.get("/health")
+def health_check():
+    return {
+        "success": True,
+        "status": "healthy"
+    }
