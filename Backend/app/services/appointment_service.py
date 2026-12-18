@@ -1,222 +1,138 @@
-#File: app/services/dashboard_service.py
+# Medical Management System
+# Business logic and application rules
+# backend/app/services/appointment_service.py
 
-from ..repositories.patient_repository import PatientRepository
-from ..repositories.doctor_repository import DoctorRepository
-from ..repositories.appointment_repository import AppointmentRepository
-from ..repositories.prescription_repository import PrescriptionRepository
-from ..repositories.billing_repository import BillingRepository
-from ..repositories.laboratory_repository import LaboratoryRepository
-from ..repositories.notification_repository import NotificationRepository
+from datetime import datetime
+from typing import Any, Mapping, Optional
 
-class DashboardService:
-    """
-    Business logic for dashboard operations.
-    """
-    @staticmethod
-    async def get_summary(db):
-        """
-        Dashboard summary cards.
-        """
 
-        return {
-            "total_patients":
-                await PatientRepository.count(db),
+class AppointmentService:
+	"""Appointment operations and rules, backed by a SQLAlchemy-style session."""
 
-            "total_doctors":
-                await DoctorRepository.count(db),
+	ACTIVE_STATUSES = {"scheduled", "confirmed"}
+	ALLOWED_STATUSES = ACTIVE_STATUSES | {"cancelled", "completed"}
+	EDITABLE_FIELDS = {"patient_id", "doctor_id", "appointment_date", "status", "notes"}
 
-            "total_appointments":
-                await AppointmentRepository.count(db),
+	def __init__(self, db: Any, appointment_model: Any) -> None:
+		self.db = db
+		self.appointment_model = appointment_model
 
-            "total_prescriptions":
-                await PrescriptionRepository.count(db),
+	def create_appointment(self, data: Mapping[str, Any]) -> Any:
+		values = dict(data)
+		self._validate_required(values)
+		values.setdefault("status", "scheduled")
+		self._validate_status(values["status"])
+		self._validate_date(values["appointment_date"])
+		self._ensure_slot_available(
+			values["doctor_id"], values["appointment_date"]
+		)
 
-            "total_revenue":
-                await BillingRepository.total_revenue(db),
+		appointment = self.appointment_model(**values)
+		try:
+			self.db.add(appointment)
+			self.db.commit()
+			self.db.refresh(appointment)
+			return appointment
+		except Exception:
+			self.db.rollback()
+			raise
 
-            "total_lab_tests":
-                await LaboratoryRepository.count(db),
+	def get_appointment(self, appointment_id: Any) -> Any:
+		appointment = self.db.query(self.appointment_model).get(appointment_id)
+		if appointment is None:
+			raise LookupError("Appointment not found")
+		return appointment
 
-            "total_notifications":
-                await NotificationRepository.count(db),
-        }
+	def list_appointments(
+		self,
+		patient_id: Optional[Any] = None,
+		doctor_id: Optional[Any] = None,
+		status: Optional[str] = None,
+	) -> list[Any]:
+		query = self.db.query(self.appointment_model)
+		if patient_id is not None:
+			query = query.filter(self.appointment_model.patient_id == patient_id)
+		if doctor_id is not None:
+			query = query.filter(self.appointment_model.doctor_id == doctor_id)
+		if status is not None:
+			self._validate_status(status)
+			query = query.filter(self.appointment_model.status == status)
+		return query.all()
 
-    @staticmethod
-    async def get_statistics(db):
-        """
-        Dashboard statistics.
-        """
+	def update_appointment(self, appointment_id: Any, changes: Mapping[str, Any]) -> Any:
+		appointment = self.get_appointment(appointment_id)
+		values = dict(changes)
+		unknown = values.keys() - self.EDITABLE_FIELDS
+		if unknown:
+			raise ValueError(f"Unsupported appointment fields: {', '.join(sorted(unknown))}")
 
-        return {
+		if "status" in values:
+			self._validate_status(values["status"])
+		if "appointment_date" in values:
+			self._validate_date(values["appointment_date"])
 
-            "today_patients":
-                await PatientRepository.today_count(db),
+		doctor_id = values.get("doctor_id", appointment.doctor_id)
+		appointment_date = values.get("appointment_date", appointment.appointment_date)
+		if (
+			doctor_id != appointment.doctor_id
+			or appointment_date != appointment.appointment_date
+		):
+			self._ensure_slot_available(
+				doctor_id, appointment_date, exclude_id=appointment_id
+			)
 
-            "today_appointments":
-                await AppointmentRepository.today_count(db),
+		try:
+			for field, value in values.items():
+				setattr(appointment, field, value)
+			self.db.commit()
+			self.db.refresh(appointment)
+			return appointment
+		except Exception:
+			self.db.rollback()
+			raise
 
-            "completed_appointments":
-                await AppointmentRepository.completed_count(db),
+	def cancel_appointment(self, appointment_id: Any) -> Any:
+		appointment = self.get_appointment(appointment_id)
+		if appointment.status in {"completed", "cancelled"}:
+			raise ValueError(f"Cannot cancel an appointment with status '{appointment.status}'")
+		return self.update_appointment(appointment_id, {"status": "cancelled"})
 
-            "pending_appointments":
-                await AppointmentRepository.pending_count(db),
+	def delete_appointment(self, appointment_id: Any) -> None:
+		appointment = self.get_appointment(appointment_id)
+		try:
+			self.db.delete(appointment)
+			self.db.commit()
+		except Exception:
+			self.db.rollback()
+			raise
 
-            "cancelled_appointments":
-                await AppointmentRepository.cancelled_count(db),
+	@staticmethod
+	def _validate_required(data: Mapping[str, Any]) -> None:
+		for field in ("patient_id", "doctor_id", "appointment_date"):
+			if data.get(field) is None:
+				raise ValueError(f"'{field}' is required")
 
-            "active_doctors":
-                await DoctorRepository.active_count(db),
+	@staticmethod
+	def _validate_date(value: Any) -> None:
+		if not isinstance(value, datetime):
+			raise ValueError("appointment_date must be a datetime")
 
-            "pending_lab_tests":
-                await LaboratoryRepository.pending_count(db),
+	@classmethod
+	def _validate_status(cls, status: str) -> None:
+		if status not in cls.ALLOWED_STATUSES:
+			raise ValueError(f"Invalid appointment status: {status}")
 
-            "completed_lab_tests":
-                await LaboratoryRepository.completed_count(db),
+	def _ensure_slot_available(
+		self, doctor_id: Any, appointment_date: datetime, exclude_id: Any = None
+	) -> None:
+		query = self.db.query(self.appointment_model).filter(
+			self.appointment_model.doctor_id == doctor_id,
+			self.appointment_model.appointment_date == appointment_date,
+			self.appointment_model.status.in_(self.ACTIVE_STATUSES),
+		)
+		if exclude_id is not None:
+			query = query.filter(self.appointment_model.id != exclude_id)
+		if query.first() is not None:
+			raise ValueError("The doctor already has an appointment at this time")
 
-            "unpaid_bills":
-                await BillingRepository.unpaid_count(db),
 
-            "monthly_revenue":
-                await BillingRepository.monthly_revenue(db),
-        }
-
-    @staticmethod
-    async def get_chart_data(
-        db,
-        period: str,
-    ):
-        """
-        Dashboard chart data.
-        """
-        return {
-            "period": period,
-            "appointments":
-                await AppointmentRepository.chart_data(
-                    db,
-                    period,
-                ),
-            "patients":
-                await PatientRepository.chart_data(
-                    db,
-                    period,
-                ),
-            "revenue":
-                await BillingRepository.chart_data(
-                    db,
-                    period,
-                ),
-        }
-    @staticmethod
-    async def get_recent_activities(
-        db,
-        limit: int,
-    ):
-        """
-        Recent system activities.
-        """
-        activities = await NotificationRepository.recent_activities(
-            db,
-            limit,
-        )
-        return {
-            "total": len(activities),
-            "activities": activities,
-        }
-    @staticmethod
-    async def get_admin_dashboard(db):
-        """
-        Administrator dashboard.
-        """
-        return {
-            "summary":
-                await DashboardService.get_summary(db),
-            "statistics":
-                await DashboardService.get_statistics(db),
-            "recent_activities":
-                (
-                    await DashboardService.get_recent_activities(
-                        db,
-                        10,
-                    )
-                )["activities"],
-        }
-    @staticmethod
-    async def get_doctor_dashboard(
-        db,
-        doctor_id: int,
-    ):
-        """
-        Doctor dashboard.
-        """
-        return {
-            "today_appointments":
-                await AppointmentRepository.today_by_doctor(
-                    db,
-                    doctor_id,
-                ),
-            "upcoming_appointments":
-                await AppointmentRepository.upcoming_by_doctor(
-                    db,
-                    doctor_id,
-                ),
-            "completed_appointments":
-                await AppointmentRepository.completed_by_doctor(
-                    db,
-                    doctor_id,
-                ),
-            "total_patients":
-                await PatientRepository.total_by_doctor(
-                    db,
-                    doctor_id,
-                ),
-            "pending_prescriptions":
-                await PrescriptionRepository.pending_by_doctor(
-                    db,
-                    doctor_id,
-                ),
-            "pending_lab_results":
-                await LaboratoryRepository.pending_by_doctor(
-                    db,
-                    doctor_id,
-                ),
-        }
-    @staticmethod
-    async def get_patient_dashboard(
-        db,
-        patient_id: int,
-    ):
-        """
-        Patient dashboard.
-        """
-        return {
-            "next_appointment_date":
-                await AppointmentRepository.next_for_patient(
-                    db,
-                    patient_id,
-                ),
-            "total_appointments":
-                await AppointmentRepository.total_for_patient(
-                    db,
-                    patient_id,
-                ),
-            "total_prescriptions":
-                await PrescriptionRepository.total_for_patient(
-                    db,
-                    patient_id,
-                ),
-            "pending_lab_results":
-                await LaboratoryRepository.pending_for_patient(
-                    db,
-                    patient_id,
-                ),
-            "unpaid_bills":
-                await BillingRepository.unpaid_for_patient(
-                    db,
-                    patient_id,
-                ),
-            "notifications":
-                await NotificationRepository.unread_count(
-                    db,
-                    patient_id,
-                ),
-        }
